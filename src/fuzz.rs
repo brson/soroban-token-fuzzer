@@ -8,8 +8,9 @@ use itertools::Itertools;
 use libfuzzer_sys::Corpus;
 use num_bigint::BigInt;
 use sha2::{Digest, Sha256};
+use soroban_sdk::testutils::MuxedAddress as _;
 use soroban_sdk::testutils::Snapshot;
-use soroban_sdk::testutils::{Events, Ledger, LedgerInfo};
+use soroban_sdk::testutils::{EnvTestConfig, Events, Ledger, LedgerInfo};
 use soroban_sdk::xdr::{ContractDataDurability, LedgerKey};
 use soroban_sdk::xdr::{
     HashIdPreimage, HashIdPreimageSorobanAuthorization, InvokeContractArgs, ScAddress, ScSymbol,
@@ -19,8 +20,8 @@ use soroban_sdk::xdr::{
 use soroban_sdk::xdr::{Limited, Limits, WriteXdr};
 use soroban_sdk::xdr::{ScErrorCode, ScErrorType};
 use soroban_sdk::{
-    contract, contractimpl, contracttype, token::Client, Address, Bytes, BytesN, Env, Error,
-    IntoVal, InvokeError, TryFromVal, Val,
+    contract, contractimpl, contracttype, token::TokenClient, Address, Bytes, BytesN, Env, Error,
+    IntoVal, InvokeError, MuxedAddress, TryFromVal, Val,
 };
 use std::collections::BTreeMap;
 use std::vec::Vec as RustVec;
@@ -49,7 +50,9 @@ pub fn fuzz_token(config: Config, input: Input) -> Corpus {
 
     // The initial Env. This will be destroyed and recreated when we advance time,
     // to simulate distinct transactions.
-    let mut env = Env::default();
+    let mut env = Env::new_with_config(EnvTestConfig {
+        capture_snapshot_at_drop: false,
+    });
     set_env_prng_seed(&env, &mut env_prng_seed);
 
     let token_contract_id_bytes: RustVec<u8>;
@@ -98,7 +101,7 @@ pub fn fuzz_token(config: Config, input: Input) -> Corpus {
     for transaction in &input.transactions {
         // The Env will be different for each tx, so we need to reconstruct
         // everything that depends on it.
-        env.budget().reset_unlimited();
+        env.cost_estimate().budget().reset_unlimited();
 
         for command in &transaction.commands {
             exec_command(
@@ -311,6 +314,12 @@ fn exec_command(
             }
         }
         Command::Transfer(input) => {
+            let to_addr = &accounts[input.to_account_index].address;
+            let to_muxed = match input.to_muxed_id {
+                Some(id) => MuxedAddress::new(to_addr, id),
+                None => MuxedAddress::from(to_addr),
+            };
+
             mock_auths_for_command(
                 env,
                 "transfer",
@@ -320,7 +329,7 @@ fn exec_command(
                 signature_nonce,
                 (
                     &accounts[input.from_account_index].address,
-                    &accounts[input.to_account_index].address,
+                    &to_muxed,
                     input.amount.0,
                 )
                     .into_val(env),
@@ -328,7 +337,7 @@ fn exec_command(
 
             let r = token_client.try_transfer(
                 &accounts[input.from_account_index].address,
-                &accounts[input.to_account_index].address,
+                &to_muxed,
                 &input.amount.0,
             );
 
@@ -575,7 +584,7 @@ impl ContractState {
 struct CurrentState<'a> {
     accounts: Vec<TestSigner>,
     admin_client: Box<dyn TokenAdminClient<'a> + 'a>,
-    token_client: Client<'a>,
+    token_client: TokenClient<'a>,
 }
 
 impl<'a> CurrentState<'a> {
@@ -588,7 +597,7 @@ impl<'a> CurrentState<'a> {
         let token_contract_id =
             Address::from_string_bytes(&Bytes::from_slice(env, &token_contract_id_bytes));
         let admin_client = config.new_admin_client(env, &token_contract_id);
-        let token_client = Client::new(env, &token_contract_id);
+        let token_client = TokenClient::new(env, &token_contract_id);
 
         let accounts = address_generator.generate_signers(env);
 
@@ -728,7 +737,10 @@ fn advance_env(prev_env: Env, ledgers: u32, env_prng_seed: &mut u64) -> Env {
         purge_expired_entries(&mut snapshot);
         // todo purge events and auths?
 
-        let env = Env::from_snapshot(snapshot);
+        let mut env = Env::from_snapshot(snapshot);
+        env.set_config(EnvTestConfig {
+            capture_snapshot_at_drop: false,
+        });
         set_env_prng_seed(&env, env_prng_seed);
 
         env
@@ -768,7 +780,15 @@ fn verify_token_contract_result(env: &Env, r: &TokenContractResult) {
 
 fn print_diagnostics(env: &Env) {
     eprintln!("recent events (10):");
-    for (i, event) in env.events().all().iter().rev().take(10).enumerate() {
+    for (i, event) in env
+        .events()
+        .all()
+        .events()
+        .iter()
+        .rev()
+        .take(10)
+        .enumerate()
+    {
         eprintln!("{i}: {event:?}");
     }
 }
@@ -811,7 +831,7 @@ fn mock_auths_for_command(
             // contract addresses need to have registered contracts to be authorizers,
             // at least according to the sdk's mock_auths method
             if is_contract_address {
-                env.register_contract(&signer.address, MockAuthContract);
+                env.register_at(&signer.address, MockAuthContract, ());
             }
 
             let mut credentials = SorobanAddressCredentials {
@@ -945,7 +965,7 @@ fn set_env_prng_seed(env: &Env, env_prng_seed: &mut u64) {
     seed[6] = (*env_prng_seed >> (8 * 6)) as u8;
     seed[7] = (*env_prng_seed >> (8 * 7)) as u8;
 
-    env.set_base_prng_seed(seed);
+    env.host().set_base_prng_seed(seed).unwrap();
 
     *env_prng_seed += 1;
 }

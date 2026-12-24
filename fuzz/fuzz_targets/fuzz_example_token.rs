@@ -35,19 +35,15 @@ impl ContractTokenOps for TokenOps {
     ///
     /// This function will be called once.
     fn register_contract_init(&self, env: &Env, admin: &Address) -> Address {
-        let token_contract_id = env.register_contract(None, example_token::contract::Token);
-
-        let admin_client = example_token::TokenClient::new(&env, &token_contract_id);
-        let r = admin_client.try_initialize(
-            &admin,
-            &10,
-            &String::from_str(&env, "token"),
-            &String::from_str(&env, "TKN"),
-        );
-
-        assert!(r.is_ok());
-
-        token_contract_id
+        env.register(
+            example_token::contract::Token,
+            (
+                admin,
+                10_u32,
+                String::from_str(env, "token"),
+                String::from_str(env, "TKN"),
+            ),
+        )
     }
 
     /// Register the contract with the environment.
@@ -56,7 +52,7 @@ impl ContractTokenOps for TokenOps {
     /// after the first, i.e. every time time is advanced
     /// and the `Env` is recreated.
     fn reregister_contract(&self, env: &Env, token_contract_id: &Address) {
-        env.register_contract(Some(token_contract_id), example_token::contract::Token);
+        reregister_native_contract(env, token_contract_id, example_token::contract::Token);
     }
 
     /// Create an admin client.
@@ -66,7 +62,7 @@ impl ContractTokenOps for TokenOps {
         token_contract_id: &Address,
     ) -> Box<dyn TokenAdminClient<'a> + 'a> {
         Box::new(AdminClient {
-            client: example_token::TokenClient::new(&env, &token_contract_id),
+            client: example_token::TokenClient::new(env, token_contract_id),
         })
     }
 }

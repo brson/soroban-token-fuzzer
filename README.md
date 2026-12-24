@@ -10,15 +10,7 @@ to gain confidence in their code.
 
 ## Prerequisites
 
-At present, this requires a specific commit of `rs-soroban-env`
-and `rs-soroban-sdk` to be checked out in directories adjacent to `soroban-token-fuzzer`.
-
-- rs-soroban-env repo  : https://github.com/stellar/rs-stellar-contract-env.git
-- rs-soroban-env commit: f035dda68e061a8fa18ab0c4e35b4b0618d15324
-- rs-soroban-sdk repo  : https://github.com/brson/rs-stellar-contract-sdk.git
-- rs-soroban-sdk commit: a2499ddb86f23f0820faeb77e46f391aa4194a3b
-
-This changes over time as the SDK changes.
+Requires Rust and `soroban-sdk` 30.x (resolved directly from crates.io; no local SDK checkout required).
 
 
 ## How to use

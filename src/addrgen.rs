@@ -3,7 +3,7 @@ use arbitrary::Unstructured;
 use ed25519_dalek::SigningKey;
 use soroban_sdk::testutils::arbitrary::arbitrary;
 use soroban_sdk::xdr::{
-    AccountEntry, AccountEntryExt, AccountId, AlphaNum4, AssetCode4, Hash, LedgerEntry,
+    AccountEntry, AccountEntryExt, AccountId, AlphaNum4, AssetCode4, ContractId, Hash, LedgerEntry,
     LedgerEntryData, LedgerEntryExt, LedgerKey, LedgerKeyAccount, LedgerKeyTrustLine, PublicKey,
     ScAddress, SequenceNumber, Signer, SignerKey, Thresholds, TrustLineAsset, TrustLineEntry,
     TrustLineEntryExt, TrustLineFlags, Uint256,
@@ -77,9 +77,11 @@ impl AddressGenerator {
                     test_signer
                 }
                 AddressType::Contract => {
-                    let address =
-                        Address::try_from_val(env, &ScAddress::Contract(Hash(signer_bytes)))
-                            .unwrap();
+                    let address = Address::try_from_val(
+                        env,
+                        &ScAddress::Contract(ContractId(Hash(signer_bytes))),
+                    )
+                    .unwrap();
                     let test_signer = TestSigner { address, key: None };
 
                     test_signer
@@ -103,6 +105,7 @@ impl AddressGenerator {
                     create_default_trustline(&env, &account_id);
                 }
                 ScAddress::Contract(_) => {}
+                _ => {}
             }
         });
     }
@@ -135,18 +138,15 @@ fn create_default_account(env: &Env, account_id: &AccountId, signers: Vec<(&Sign
     };
 
     env.host()
-        .with_mut_storage(|storage| {
-            storage.put(
-                &Rc::new(key),
-                &Rc::new(LedgerEntry {
-                    last_modified_ledger_seq: 0,
-                    data: LedgerEntryData::Account(acc_entry),
-                    ext: LedgerEntryExt::V0,
-                }),
-                None,
-                soroban_env_host::budget::AsBudget::as_budget(env.host()),
-            )
-        })
+        .add_ledger_entry(
+            &Rc::new(key),
+            &Rc::new(LedgerEntry {
+                last_modified_ledger_seq: 0,
+                data: LedgerEntryData::Account(acc_entry),
+                ext: LedgerEntryExt::V0,
+            }),
+            None,
+        )
         .expect("ok");
 }
 
@@ -184,17 +184,14 @@ fn create_default_trustline(env: &Env, account_id: &AccountId) {
     };
 
     env.host()
-        .with_mut_storage(|storage| {
-            storage.put(
-                &Rc::new(key),
-                &Rc::new(LedgerEntry {
-                    last_modified_ledger_seq: 0,
-                    data: LedgerEntryData::Trustline(trustline_entry),
-                    ext: LedgerEntryExt::V0,
-                }),
-                None,
-                soroban_env_host::budget::AsBudget::as_budget(env.host()),
-            )
-        })
+        .add_ledger_entry(
+            &Rc::new(key),
+            &Rc::new(LedgerEntry {
+                last_modified_ledger_seq: 0,
+                data: LedgerEntryData::Trustline(trustline_entry),
+                ext: LedgerEntryExt::V0,
+            }),
+            None,
+        )
         .expect("ok");
 }

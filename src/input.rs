@@ -99,6 +99,7 @@ pub struct TransferInput {
     pub from_account_index: usize,
     #[arbitrary(with = |u: &mut Unstructured| u.int_in_range(0..=NUMBER_OF_ADDRESSES - 1))]
     pub to_account_index: usize,
+    pub to_muxed_id: Option<u64>,
     #[arbitrary(with = |u: &mut Unstructured| {
         // biased bool - only sometimes decline the auth
         Ok(<[bool; NUMBER_OF_ADDRESSES]>::try_from(
