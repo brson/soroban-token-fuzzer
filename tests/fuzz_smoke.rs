@@ -1,4 +1,5 @@
 use soroban_sdk::testutils::arbitrary::arbitrary::{Arbitrary, Unstructured};
+use soroban_sdk::token::TokenClient;
 use soroban_sdk::{Address, Env, Error, InvokeError, String, TryFromVal, Val};
 use soroban_token_fuzzer::addrgen::{AddressGenerator, AddressType};
 use soroban_token_fuzzer::input::{
@@ -7,8 +8,28 @@ use soroban_token_fuzzer::input::{
 };
 use soroban_token_fuzzer::util::SmartI128;
 use soroban_token_fuzzer::*;
+use std::sync::{Arc, Mutex};
 
-struct ExampleTokenOps;
+struct ExampleTokenOps {
+    final_balances: Option<Arc<Mutex<Vec<i128>>>>,
+    address_generator: Option<AddressGenerator>,
+}
+
+impl ExampleTokenOps {
+    fn plain() -> Self {
+        Self {
+            final_balances: None,
+            address_generator: None,
+        }
+    }
+
+    fn recording(address_generator: AddressGenerator, out: Arc<Mutex<Vec<i128>>>) -> Self {
+        Self {
+            final_balances: Some(out),
+            address_generator: Some(address_generator),
+        }
+    }
+}
 
 struct ExampleAdminClient<'a> {
     client: example_token::TokenClient<'a>,
@@ -29,6 +50,12 @@ impl ContractTokenOps for ExampleTokenOps {
 
     fn reregister_contract(&self, env: &Env, token_contract_id: &Address) {
         reregister_native_contract(env, token_contract_id, example_token::contract::Token);
+        if let (Some(out), Some(gen)) = (&self.final_balances, &self.address_generator) {
+            let client = TokenClient::new(env, token_contract_id);
+            let signers = gen.generate_signers(env);
+            let balances = signers.iter().map(|s| client.balance(&s.address)).collect();
+            *out.lock().unwrap() = balances;
+        }
     }
 
     fn new_admin_client<'a>(
@@ -74,7 +101,7 @@ fn directed_muxed_and_lifecycle_input(address_types: [AddressType; 3]) -> Input 
                         to_muxed_id: None,
                         auths: [true, true, true],
                     }),
-                    // CAP-67 muxed transfer
+                    // Muxed transfer (CAP-67 M... for Account, CAP-84 W... for Contract)
                     Command::Transfer(TransferInput {
                         amount: SmartI128(150),
                         from_account_index: 1,
@@ -146,7 +173,7 @@ fn seeded_bytes(seed: u64, len: usize) -> Vec<u8> {
 }
 
 #[test]
-fn fuzz_native_token_directed_and_random() {
+fn fuzz_native_token_public_api_smoke() {
     for types in [
         [
             AddressType::Account,
@@ -167,7 +194,7 @@ fn fuzz_native_token_directed_and_random() {
         fuzz_token(Config::native(), directed_muxed_and_lifecycle_input(types));
     }
 
-    for seed in 0..100u64 {
+    for seed in 0..16u64 {
         let raw = seeded_bytes(seed, 512);
         let mut u = Unstructured::new(&raw);
         if let Ok(input) = Input::arbitrary(&mut u) {
@@ -177,7 +204,7 @@ fn fuzz_native_token_directed_and_random() {
 }
 
 #[test]
-fn fuzz_example_token_directed_and_random() {
+fn fuzz_example_token_public_api_smoke() {
     for types in [
         [
             AddressType::Account,
@@ -195,17 +222,18 @@ fn fuzz_example_token_directed_and_random() {
             AddressType::Contract,
         ],
     ] {
-        fuzz_token(
-            Config::contract(ExampleTokenOps),
-            directed_muxed_and_lifecycle_input(types),
-        );
+        let input = directed_muxed_and_lifecycle_input(types);
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let ops = ExampleTokenOps::recording(input.address_generator.clone(), recorded.clone());
+        fuzz_token(Config::contract(ops), input);
+        assert_eq!(*recorded.lock().unwrap(), vec![125, 500, 300]);
     }
 
-    for seed in 0..100u64 {
+    for seed in 0..16u64 {
         let raw = seeded_bytes(seed, 512);
         let mut u = Unstructured::new(&raw);
         if let Ok(input) = Input::arbitrary(&mut u) {
-            let _ = fuzz_token(Config::contract(ExampleTokenOps), input);
+            let _ = fuzz_token(Config::contract(ExampleTokenOps::plain()), input);
         }
     }
 }

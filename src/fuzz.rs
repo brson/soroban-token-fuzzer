@@ -26,15 +26,19 @@ use soroban_sdk::{
 use std::collections::BTreeMap;
 use std::vec::Vec as RustVec;
 
-// Don't know where this number comes from.
+// Default `min_persistent_entry_ttl - 1` (4096 - 1) in test `LedgerInfo`.
 const MAX_LEDGERS_TO_ADVANCE: u32 = 4095;
 
 type TokenContractResult =
     Result<Result<(), <() as TryFromVal<Env, Val>>::Error>, Result<Error, InvokeError>>;
 
 pub fn fuzz_token(config: Config, input: Input) -> Corpus {
+    fuzz_token_inner(config, input).0
+}
+
+fn fuzz_token_inner(config: Config, input: Input) -> (Corpus, Option<ContractState>) {
     if input.transactions.iter().all(|tx| tx.commands.is_empty()) {
-        return Corpus::Reject;
+        return (Corpus::Reject, None);
     }
 
     //eprintln!("input: {input:#?}");
@@ -42,7 +46,7 @@ pub fn fuzz_token(config: Config, input: Input) -> Corpus {
     // We use a new Env each transaction, and the prng seed needs to be set
     // explicitly. This variable tracks the seed. If we don't change the seed we
     // see mysterious errors calling unknown contract methods because we
-    // accidentally generated duplicate addresses (in Env::register_contract)
+    // accidentally generated duplicate addresses (in Env::register)
     // and installed different contracts to them.
     //
     // cc https://discord.com/channels/897514728459468821/1202349664196632677/1216880949124534293
@@ -53,6 +57,7 @@ pub fn fuzz_token(config: Config, input: Input) -> Corpus {
     let mut env = Env::new_with_config(EnvTestConfig {
         capture_snapshot_at_drop: false,
     });
+    env.cost_estimate().disable_resource_limits();
     set_env_prng_seed(&env, &mut env_prng_seed);
 
     let token_contract_id_bytes: RustVec<u8>;
@@ -160,7 +165,7 @@ pub fn fuzz_token(config: Config, input: Input) -> Corpus {
         }
     }
 
-    Corpus::Keep
+    (Corpus::Keep, Some(contract_state))
 }
 
 fn exec_command(
@@ -196,10 +201,9 @@ fn exec_command(
                 assert!(r.is_err());
             }
 
-            // fixme We use mock_auths in Comet mint
-            /*if input.auths[0] == false {
+            if !input.auths[0] {
                 assert!(r.is_err());
-            }*/
+            }
 
             if let Ok(r) = r {
                 let _r = r.expect("ok");
@@ -741,29 +745,42 @@ fn advance_env(prev_env: Env, ledgers: u32, env_prng_seed: &mut u64) -> Env {
         env.set_config(EnvTestConfig {
             capture_snapshot_at_drop: false,
         });
+        env.cost_estimate().disable_resource_limits();
         set_env_prng_seed(&env, env_prng_seed);
 
         env
     }
 }
 
+/// Purge expired temporary ledger entries before restoring the snapshot.
+///
+/// Under CAP-66 (Protocol 23+), expired `Persistent` and `ContractCode` entries
+/// are archived rather than deleted and are auto-restored by the host on access,
+/// so they must remain in the snapshot. Only `Temporary` entries vanish on
+/// expiration.
 fn purge_expired_entries(snapshot: &mut Snapshot) {
-    snapshot.ledger.ledger_entries.retain(|entry| {
-        let (_key, (_entry, expiration_ledger)) = entry;
-
-        if let Some(expiration_ledger) = expiration_ledger {
-            if *expiration_ledger < snapshot.ledger.sequence_number {
-                false
-            } else {
-                true
+    let curr_ledger = snapshot.ledger.sequence_number;
+    snapshot
+        .ledger
+        .ledger_entries
+        .retain(|(key, (_entry, expiration_ledger))| {
+            let is_temporary = matches!(
+                key.as_ref(),
+                LedgerKey::ContractData(data)
+                    if data.durability == ContractDataDurability::Temporary
+            );
+            if !is_temporary {
+                return true;
             }
-        } else {
-            // what does it mean for storage to not have an expiration ledger?
-            true
-        }
-    });
+
+            expiration_ledger.map_or(true, |exp| exp >= curr_ledger)
+        });
 }
 
+// Note: `soroban-env-host` normalizes recoverable non-contract errors to
+// `Context/InvalidAction` before returning to `try_*` clients, so bare panics
+// currently surface as `Context/InvalidAction` rather than `WasmVm/InvalidAction`.
+// Preserved as-is for parity with existing token contracts (including `example-token`).
 fn verify_token_contract_result(env: &Env, r: &TokenContractResult) {
     match r {
         Err(Ok(e)) => {
@@ -926,25 +943,23 @@ fn check_for_zero_allowance_bug(
         return;
     }
 
-    let get_temp_ttls = |snapshot: &Snapshot| -> RustVec<Option<u32>> {
+    let get_temp_ttls = |snapshot: &Snapshot| -> BTreeMap<LedgerKey, Option<u32>> {
         snapshot
             .ledger
             .ledger_entries
             .iter()
-            .filter_map(|(key, (_entry, ttl))| {
-                match **key {
-                    LedgerKey::ContractData(ref data) => {
-                        // Only worry about storage for the contract under test
-                        if data.contract != contract_address {
-                            return None;
-                        }
-                        match data.durability {
-                            ContractDataDurability::Temporary => Some(*ttl),
-                            _ => None,
-                        }
+            .filter_map(|(key, (_entry, ttl))| match **key {
+                LedgerKey::ContractData(ref data) => {
+                    // Only worry about storage for the contract under test
+                    if data.contract != contract_address {
+                        return None;
                     }
-                    _ => None,
+                    match data.durability {
+                        ContractDataDurability::Temporary => Some(((**key).clone(), *ttl)),
+                        _ => None,
+                    }
                 }
+                _ => None,
             })
             .collect()
     };
@@ -968,4 +983,421 @@ fn set_env_prng_seed(env: &Env, env_prng_seed: &mut u64) {
     env.host().set_base_prng_seed(seed).unwrap();
 
     *env_prng_seed += 1;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::addrgen::AddressType;
+    use soroban_sdk::String;
+
+    struct ExampleTokenOps;
+
+    struct ExampleAdminClient<'a> {
+        client: example_token::TokenClient<'a>,
+    }
+
+    impl ContractTokenOps for ExampleTokenOps {
+        fn register_contract_init(&self, env: &Env, admin: &Address) -> Address {
+            env.register(
+                example_token::contract::Token,
+                (
+                    admin,
+                    10_u32,
+                    String::from_str(env, "token"),
+                    String::from_str(env, "TKN"),
+                ),
+            )
+        }
+
+        fn reregister_contract(&self, env: &Env, token_contract_id: &Address) {
+            reregister_native_contract(env, token_contract_id, example_token::contract::Token);
+        }
+
+        fn new_admin_client<'a>(
+            &self,
+            env: &Env,
+            token_contract_id: &Address,
+        ) -> Box<dyn TokenAdminClient<'a> + 'a> {
+            Box::new(ExampleAdminClient {
+                client: example_token::TokenClient::new(env, token_contract_id),
+            })
+        }
+    }
+
+    impl<'a> TokenAdminClient<'a> for ExampleAdminClient<'a> {
+        fn try_mint(
+            &self,
+            to: &Address,
+            amount: &i128,
+        ) -> Result<Result<(), <() as TryFromVal<Env, Val>>::Error>, Result<Error, InvokeError>>
+        {
+            self.client.try_mint(to, amount)
+        }
+    }
+
+    fn directed_lifecycle_input(address_types: [AddressType; 3]) -> Input {
+        Input {
+            address_generator: AddressGenerator {
+                address_seed: 42,
+                address_types,
+            },
+            transactions: vec![
+                Transaction {
+                    commands: vec![
+                        Command::Mint(MintInput {
+                            amount: SmartI128(1_000),
+                            to_account_index: 1,
+                            auths: [true, true, true],
+                        }),
+                        // Unauthorized mint must be rejected and leave state unchanged.
+                        Command::Mint(MintInput {
+                            amount: SmartI128(500),
+                            to_account_index: 1,
+                            auths: [false, true, true],
+                        }),
+                        // Plain transfer: 1 -> 2 (200)
+                        Command::Transfer(TransferInput {
+                            amount: SmartI128(200),
+                            from_account_index: 1,
+                            to_account_index: 2,
+                            to_muxed_id: None,
+                            auths: [true, true, true],
+                        }),
+                        // Muxed transfer (CAP-67 M... for Account, CAP-84 W... for Contract): 1 -> 2 (150)
+                        Command::Transfer(TransferInput {
+                            amount: SmartI128(150),
+                            from_account_index: 1,
+                            to_account_index: 2,
+                            to_muxed_id: Some(987654321),
+                            auths: [true, true, true],
+                        }),
+                        Command::Approve(ApproveInput {
+                            amount: SmartI128(300),
+                            expiration_ledger: 50_000,
+                            from_account_index: 1,
+                            spender_account_index: 2,
+                            auths: [true, true, true],
+                        }),
+                        // Zero-amount transfer_from must not touch temporary TTLs.
+                        Command::TransferFrom(TransferFromInput {
+                            amount: SmartI128(0),
+                            spender_account_index: 2,
+                            from_account_index: 1,
+                            to_account_index: 0,
+                            auths: [true, true, true],
+                        }),
+                        Command::TransferFrom(TransferFromInput {
+                            amount: SmartI128(100),
+                            spender_account_index: 2,
+                            from_account_index: 1,
+                            to_account_index: 0,
+                            auths: [true, true, true],
+                        }),
+                        Command::BurnFrom(BurnFromInput {
+                            amount: SmartI128(50),
+                            spender_account_index: 2,
+                            from_account_index: 1,
+                            auths: [true, true, true],
+                        }),
+                        Command::Burn(BurnInput {
+                            amount: SmartI128(25),
+                            from_account_index: 0,
+                            auths: [true, true, true],
+                        }),
+                    ],
+                    // Multi-increment ledger advance (> MAX_LEDGERS_TO_ADVANCE).
+                    advance_ledgers: 10_000,
+                },
+                Transaction {
+                    commands: vec![
+                        // Muxed transfer after time advance: 2 -> 0 (50)
+                        Command::Transfer(TransferInput {
+                            amount: SmartI128(50),
+                            from_account_index: 2,
+                            to_account_index: 0,
+                            to_muxed_id: Some(42),
+                            auths: [true, true, true],
+                        }),
+                    ],
+                    advance_ledgers: 500,
+                },
+            ],
+        }
+    }
+
+    fn assert_directed_state(address_types: [AddressType; 3], state: &ContractState) {
+        let env = Env::new_with_config(EnvTestConfig {
+            capture_snapshot_at_drop: false,
+        });
+        let signers = AddressGenerator {
+            address_seed: 42,
+            address_types,
+        }
+        .generate_signers(&env);
+
+        // After tx 1: balances [75, 500, 350], allowance 1->2 = 150.
+        // After tx 2: 2 -> 0 (50) via muxed recipient => [125, 500, 300], allowance 1->2 = 150.
+        assert_eq!(state.get_balance(&signers[0].address), 125);
+        assert_eq!(state.get_balance(&signers[1].address), 500);
+        assert_eq!(state.get_balance(&signers[2].address), 300);
+        assert_eq!(
+            state.get_allowance(&signers[1].address, &signers[2].address),
+            150
+        );
+        assert_eq!(state.sum_of_mints, BigInt::from(1_000));
+        assert_eq!(state.sum_of_burns, BigInt::from(75));
+    }
+
+    #[test]
+    fn directed_lifecycle_exact_state_native_and_example() {
+        for types in [
+            [
+                AddressType::Account,
+                AddressType::Account,
+                AddressType::Account,
+            ],
+            [
+                AddressType::Account,
+                AddressType::Contract,
+                AddressType::Account,
+            ],
+            [
+                AddressType::Contract,
+                AddressType::Contract,
+                AddressType::Contract,
+            ],
+        ] {
+            let (corpus, state) =
+                fuzz_token_inner(Config::native(), directed_lifecycle_input(types.clone()));
+            assert!(matches!(corpus, Corpus::Keep));
+            assert_directed_state(types.clone(), state.as_ref().unwrap());
+
+            let (corpus, state) = fuzz_token_inner(
+                Config::contract(ExampleTokenOps),
+                directed_lifecycle_input(types.clone()),
+            );
+            assert!(matches!(corpus, Corpus::Keep));
+            assert_directed_state(types, state.as_ref().unwrap());
+        }
+    }
+
+    /// Minimal token contract whose getters never bump persistent TTLs.
+    /// Verifies CAP-66 archival behavior: persistent entries survive ledger
+    /// advances past `min_persistent_entry_ttl` and are auto-restored by host 30.
+    #[contract]
+    struct NonBumpingToken;
+
+    #[contracttype]
+    #[derive(Clone)]
+    enum NonBumpingKey {
+        Admin,
+        Bal(Address),
+        Allow(Address, Address),
+    }
+
+    #[contractimpl]
+    impl NonBumpingToken {
+        pub fn __constructor(e: Env, admin: Address) {
+            e.storage().instance().set(&NonBumpingKey::Admin, &admin);
+        }
+
+        pub fn mint(e: Env, to: Address, amount: i128) {
+            assert!(amount >= 0);
+            let admin: Address = e.storage().instance().get(&NonBumpingKey::Admin).unwrap();
+            admin.require_auth();
+            let bal: i128 = e
+                .storage()
+                .persistent()
+                .get(&NonBumpingKey::Bal(to.clone()))
+                .unwrap_or(0);
+            e.storage()
+                .persistent()
+                .set(&NonBumpingKey::Bal(to), &(bal + amount));
+        }
+
+        pub fn allowance(e: Env, from: Address, spender: Address) -> i128 {
+            // Deliberately does NOT extend instance or persistent TTL.
+            e.storage()
+                .temporary()
+                .get(&NonBumpingKey::Allow(from, spender))
+                .unwrap_or(0)
+        }
+
+        pub fn approve(
+            e: Env,
+            from: Address,
+            spender: Address,
+            amount: i128,
+            expiration_ledger: u32,
+        ) {
+            assert!(amount >= 0);
+            from.require_auth();
+            if amount > 0 && expiration_ledger < e.ledger().sequence() {
+                panic!("expired");
+            }
+            let key = NonBumpingKey::Allow(from, spender);
+            e.storage().temporary().set(&key, &amount);
+            if amount > 0 {
+                let live_for = expiration_ledger - e.ledger().sequence();
+                e.storage().temporary().extend_ttl(&key, live_for, live_for);
+            }
+        }
+
+        pub fn balance(e: Env, id: Address) -> i128 {
+            e.storage()
+                .persistent()
+                .get(&NonBumpingKey::Bal(id))
+                .unwrap_or(0)
+        }
+
+        pub fn transfer(e: Env, from: Address, to: MuxedAddress, amount: i128) {
+            assert!(amount >= 0);
+            from.require_auth();
+            let to_addr = to.address();
+            let from_bal = Self::balance(e.clone(), from.clone());
+            assert!(from_bal >= amount);
+            e.storage()
+                .persistent()
+                .set(&NonBumpingKey::Bal(from), &(from_bal - amount));
+            let to_bal = Self::balance(e.clone(), to_addr.clone());
+            e.storage()
+                .persistent()
+                .set(&NonBumpingKey::Bal(to_addr), &(to_bal + amount));
+        }
+
+        pub fn transfer_from(
+            _e: Env,
+            _spender: Address,
+            _from: Address,
+            _to: Address,
+            _amount: i128,
+        ) {
+            panic!("unused")
+        }
+
+        pub fn burn(_e: Env, _from: Address, _amount: i128) {
+            panic!("unused")
+        }
+
+        pub fn burn_from(_e: Env, _spender: Address, _from: Address, _amount: i128) {
+            panic!("unused")
+        }
+
+        pub fn decimals(_e: Env) -> u32 {
+            7
+        }
+
+        pub fn name(e: Env) -> String {
+            String::from_str(&e, "nonbumping")
+        }
+
+        pub fn symbol(e: Env) -> String {
+            String::from_str(&e, "NB")
+        }
+    }
+
+    struct NonBumpingOps;
+
+    struct NonBumpingAdmin<'a> {
+        client: NonBumpingTokenClient<'a>,
+    }
+
+    impl ContractTokenOps for NonBumpingOps {
+        fn register_contract_init(&self, env: &Env, admin: &Address) -> Address {
+            env.register(NonBumpingToken, (admin,))
+        }
+
+        fn reregister_contract(&self, env: &Env, token_contract_id: &Address) {
+            reregister_native_contract(env, token_contract_id, NonBumpingToken);
+        }
+
+        fn new_admin_client<'a>(
+            &self,
+            env: &Env,
+            token_contract_id: &Address,
+        ) -> Box<dyn TokenAdminClient<'a> + 'a> {
+            Box::new(NonBumpingAdmin {
+                client: NonBumpingTokenClient::new(env, token_contract_id),
+            })
+        }
+    }
+
+    impl<'a> TokenAdminClient<'a> for NonBumpingAdmin<'a> {
+        fn try_mint(
+            &self,
+            to: &Address,
+            amount: &i128,
+        ) -> Result<Result<(), <() as TryFromVal<Env, Val>>::Error>, Result<Error, InvokeError>>
+        {
+            self.client.try_mint(to, amount)
+        }
+    }
+
+    #[test]
+    fn cap66_persistent_entries_auto_restore_without_getter_ttl_bumps() {
+        let address_types = [
+            AddressType::Account,
+            AddressType::Contract,
+            AddressType::Account,
+        ];
+        let input = Input {
+            address_generator: AddressGenerator {
+                address_seed: 77,
+                address_types: address_types.clone(),
+            },
+            transactions: vec![
+                Transaction {
+                    commands: vec![
+                        Command::Mint(MintInput {
+                            amount: SmartI128(500),
+                            to_account_index: 1,
+                            auths: [true, true, true],
+                        }),
+                        Command::Approve(ApproveInput {
+                            amount: SmartI128(100),
+                            expiration_ledger: 2_000,
+                            from_account_index: 1,
+                            spender_account_index: 2,
+                            auths: [true, true, true],
+                        }),
+                    ],
+                    // Advance past default min_persistent_entry_ttl (4096) and temp expiry (2000).
+                    advance_ledgers: 10_000,
+                },
+                Transaction {
+                    commands: vec![Command::Transfer(TransferInput {
+                        amount: SmartI128(125),
+                        from_account_index: 1,
+                        to_account_index: 2,
+                        to_muxed_id: Some(7),
+                        auths: [true, true, true],
+                    })],
+                    advance_ledgers: 100,
+                },
+            ],
+        };
+
+        let (corpus, state) = fuzz_token_inner(Config::contract(NonBumpingOps), input);
+        assert!(matches!(corpus, Corpus::Keep));
+
+        let state = state.unwrap();
+        let env = Env::new_with_config(EnvTestConfig {
+            capture_snapshot_at_drop: false,
+        });
+        let signers = AddressGenerator {
+            address_seed: 77,
+            address_types,
+        }
+        .generate_signers(&env);
+
+        // Persistent balances survived archival and transferred cleanly;
+        // temporary allowance expired as expected.
+        assert_eq!(state.get_balance(&signers[1].address), 375);
+        assert_eq!(state.get_balance(&signers[2].address), 125);
+        assert_eq!(
+            state.get_allowance(&signers[1].address, &signers[2].address),
+            0
+        );
+    }
 }

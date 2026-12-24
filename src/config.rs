@@ -35,11 +35,16 @@ pub trait ContractTokenOps {
     /// This function will be called once.
     fn register_contract_init(&self, env: &Env, admin: &Address) -> Address;
 
-    /// Register the contract with the environment.
+    /// Re-register the contract with the environment after a snapshot restore.
     ///
-    /// This will be called on all subsequent transactions
-    /// after the first, i.e. every time time is advanced
-    /// and the `Env` is recreated.
+    /// This is called on every subsequent transaction after the first, whenever
+    /// time is advanced and the `Env` is recreated from a snapshot.
+    ///
+    /// - For native Rust contracts registered via `env.register(MyContract, ...)`,
+    ///   call [`reregister_native_contract`] so the in-memory Rust implementation
+    ///   is re-attached without re-invoking `__constructor` or altering storage/TTLs.
+    /// - For compiled WASM contracts registered via `env.register(WASM, ...)`,
+    ///   this can be a no-op because the bytecode persists in the ledger snapshot.
     fn reregister_contract(&self, env: &Env, token_contract_id: &Address);
 
     /// Create an admin client.
@@ -92,9 +97,15 @@ impl Config {
 
     pub fn register_contract_init(&self, env: &Env, admin: &Address) -> Address {
         match &self.kind {
-            TokenKind::Native => env
-                .register_stellar_asset_contract_v2(admin.clone())
-                .address(),
+            TokenKind::Native => {
+                let sac = env.register_stellar_asset_contract_v2(admin.clone());
+                assert_eq!(
+                    sac.issuer().address(),
+                    crate::addrgen::expected_sac_issuer(env),
+                    "SAC issuer drifted from default trustlines created in setup_account_storage"
+                );
+                sac.address()
+            }
             TokenKind::Contract(cfg) => cfg.register_contract_init(env, admin),
         }
     }
@@ -166,8 +177,10 @@ impl ContractTokenConfig {
 /// Re-attach a native Rust contract implementation after restoring an `Env`
 /// from a snapshot, without re-invoking `__constructor` or altering storage/TTLs.
 ///
-/// If either the contract instance or code entry has expired from the snapshot,
-/// this is a no-op so the missing entry is surfaced on the next call.
+/// Under CAP-66 (Protocol 23+), persistent contract instance and code entries
+/// remain in the snapshot when archived and are auto-restored by the host on
+/// access. If either entry is absent from the snapshot, this is a no-op so the
+/// missing entry is surfaced on the next call.
 pub fn reregister_native_contract<C>(env: &Env, token_contract_id: &Address, contract: C)
 where
     C: ContractFunctionSet + 'static,

@@ -10,7 +10,7 @@ to gain confidence in their code.
 
 ## Prerequisites
 
-Requires Rust and `soroban-sdk` 30.x (resolved directly from crates.io; no local SDK checkout required).
+Requires Rust 1.91+ (for `soroban-sdk` 30.x / Protocol 30, resolved directly from crates.io; no local SDK checkout required) and a nightly toolchain for `cargo-fuzz`.
 
 
 ## How to use
@@ -30,6 +30,8 @@ cargo +nightly fuzz run fuzz_native_token
 ```
 cargo +nightly fuzz run fuzz_example_token
 ```
+
+(On macOS arm64, if Apple's linker fails under ASan on `ctor` initializers, pass `--sanitizer=none`.)
 
 The main part of this project is the
 `soroban-token-fuzzer` crate, in the root directory of this repo.
@@ -67,7 +69,10 @@ crate.
    doc = false
    ```
 
-4) Adapt `fuzz_my_token.rs` to use your token.
+4) Adapt `fuzz_my_token.rs` to use your token. In `ContractTokenOps::reregister_contract`,
+   native Rust contracts should call `reregister_native_contract` so the implementation is
+   re-attached after snapshot restores without re-running `__constructor`; compiled WASM
+   contracts can leave `reregister_contract` as a no-op.
 
 Now you can fuzz your token with
 
@@ -105,11 +110,14 @@ After every step various invariants are asserted:
 - All pairs of addresses have allowance equal to the fuzzer's own accounting of allowances.
 - All current balances are greater than or equal to 0.
 - All current balances are equal to the fuzzer's own accounting of balances.
-- Contract calls do not panic (unless it's with `panic_with_error!`).
-  An error of type [`WasmVm`](https://docs.rs/soroban-sdk/latest/soroban_sdk/xdr/enum.ScErrorType.html#variant.WasmVm)
-  and code [`InvalidAction`](https://docs.rs/soroban-sdk/latest/soroban_sdk/xdr/enum.ScErrorCode.html#variant.InvalidAction)
-  is considered a panic,
-  as that is what the runtime generates on panic.
+- `transfer` exercises plain `Address` recipients as well as muxed recipients:
+  `MuxedAccount` (`M...`, CAP-67) and `MuxedContract` (`W...`, CAP-84).
+  (Adding `TransferInput::to_muxed_id` changes the `Arbitrary` input layout relative
+  to older corpora.)
+- Contract calls do not panic with `WasmVm/InvalidAction` (unless via `panic_with_error!`).
+  *Known limitation:* `soroban-env-host` normalizes recoverable non-contract errors to
+  `Context/InvalidAction` before returning to `try_*` clients, so bare panics currently
+  do not trip this check.
 - Math does not overflow (detected as a panic).
 - For `approve`, `transfer`, `transfer_from`, `burn_from`, `burn`,
   if the input amount is negative, the call returns an error.

@@ -14,15 +14,10 @@ testutils = []
 [dependencies]
 libfuzzer-sys = "0.4"
 num-bigint = "0.4"
-stellar-strkey = "0.0.8"
 itertools = "0.12.0"
 
 soroban-sdk.version = "30.1.0"
-
 soroban-sdk.features = ["testutils"]
-soroban-ledger-snapshot = "30.1.0"
-soroban-env-common = "30.0.1"
-soroban-env-host = "30.0.1"
 ed25519-dalek = {version = "2.0.0", features = ["rand_core"] }
 sha2 = "0.10.9"
 
