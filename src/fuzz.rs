@@ -21,7 +21,7 @@ use soroban_sdk::xdr::{Limited, Limits, WriteXdr};
 use soroban_sdk::xdr::{ScErrorCode, ScErrorType};
 use soroban_sdk::{
     contract, contractimpl, contracttype, token::TokenClient, Address, Bytes, BytesN, Env, Error,
-    IntoVal, InvokeError, MuxedAddress, TryFromVal, Val,
+    IntoVal, InvokeError, MuxedAddress, Symbol, TryFromVal, Val,
 };
 use std::collections::BTreeMap;
 use std::vec::Vec as RustVec;
@@ -34,6 +34,73 @@ type TokenContractResult =
 
 pub fn fuzz_token(config: Config, input: Input) -> Corpus {
     fuzz_token_inner(config, input).0
+}
+
+/// Run directed positive and malformed-argument checks before fuzzing a token.
+/// Typed `TokenClient` calls cannot send a Bytes value in an Address position.
+/// A separate environment keeps mock authorization from weakening the main fuzzer.
+pub fn audit_token_arguments(config: Config) {
+    let env = Env::new_with_config(EnvTestConfig {
+        capture_snapshot_at_drop: false,
+    });
+    env.cost_estimate().disable_resource_limits();
+    let addresses = AddressGenerator {
+        address_seed: 42,
+        address_types: [
+            crate::addrgen::AddressType::Account,
+            crate::addrgen::AddressType::Account,
+            crate::addrgen::AddressType::Account,
+        ],
+    };
+    addresses.setup_account_storage(&env);
+    let signers = addresses.generate_signers(&env);
+    let admin = &signers[0].address;
+    let recipient = &signers[1].address;
+    let contract = config.register_contract_init(&env, admin);
+    env.mock_all_auths();
+
+    // A reject-all contract must fail this audit even if it rejects every bad input.
+    let admin_client = config.new_admin_client(&env, &contract);
+    admin_client
+        .try_mint(admin, &2)
+        .expect("valid mint was rejected")
+        .expect("valid mint returned the wrong type");
+    let token = TokenClient::new(&env, &contract);
+    assert_eq!(
+        token.balance(admin),
+        2,
+        "valid mint did not credit the admin"
+    );
+    token.transfer(admin, &MuxedAddress::from(recipient), &1);
+    assert_eq!(
+        token.balance(recipient),
+        1,
+        "valid transfer did not credit the recipient"
+    );
+
+    let malformed = Bytes::from_slice(&env, &[0; 21_704]);
+    let cases: [(&str, soroban_sdk::Vec<Val>); 3] = [
+        ("approve", (admin, &malformed, 0_i128, 0_u32).into_val(&env)),
+        ("burn_from", (recipient, &malformed, 0_i128).into_val(&env)),
+        (
+            "transfer_from",
+            (recipient, &malformed, admin, 0_i128).into_val(&env),
+        ),
+    ];
+    for (function, args) in cases {
+        let before = env.to_snapshot().ledger;
+        let result =
+            env.try_invoke_contract::<Val, Error>(&contract, &Symbol::new(&env, function), args);
+        assert!(
+            result.is_err(),
+            "{function} accepted Bytes in an Address position"
+        );
+        assert_eq!(
+            env.to_snapshot().ledger,
+            before,
+            "{function} changed ledger state after malformed input"
+        );
+    }
 }
 
 fn fuzz_token_inner(config: Config, input: Input) -> (Corpus, Option<ContractState>) {

@@ -174,6 +174,7 @@ fn seeded_bytes(seed: u64, len: usize) -> Vec<u8> {
 
 #[test]
 fn fuzz_native_token_public_api_smoke() {
+    audit_token_arguments(Config::native());
     for types in [
         [
             AddressType::Account,
@@ -205,6 +206,7 @@ fn fuzz_native_token_public_api_smoke() {
 
 #[test]
 fn fuzz_example_token_public_api_smoke() {
+    audit_token_arguments(Config::contract(ExampleTokenOps::plain()));
     for types in [
         [
             AddressType::Account,

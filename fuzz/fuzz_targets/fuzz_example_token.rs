@@ -3,6 +3,9 @@
 use libfuzzer_sys::{fuzz_target, Corpus};
 use soroban_sdk::{Address, Env, Error, InvokeError, String, TryFromVal, Val};
 use soroban_token_fuzzer::*;
+use std::sync::Once;
+
+static AUDIT: Once = Once::new();
 
 // This is the entrypoint.
 //
@@ -14,6 +17,7 @@ use soroban_token_fuzzer::*;
 // instruct the fuzzer that the `Input` case was unusable
 // (for various reasons).
 fuzz_target!(|input: Input| -> Corpus {
+    AUDIT.call_once(|| audit_token_arguments(Config::contract(TokenOps)));
     // Each token needs to construct its own `Config` by passing
     // to `contract` a type that implements `ContractTokenOps`.
     let config = Config::contract(TokenOps);

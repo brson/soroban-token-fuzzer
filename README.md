@@ -39,6 +39,13 @@ It is a library that implements reusable token fuzzing logic.
 Customized token fuzzers are programs that link to `soroban-token-fuzzer`
 and run it with their own configuration.
 
+Each in-tree fuzz target first runs `audit_token_arguments` once. It requires a
+successful mint and transfer, then sends a large `Bytes` value where `approve`,
+`burn_from`, and `transfer_from` require an `Address`. Every malformed call must
+fail without changing ledger state. This catches bugs hidden by typed
+`TokenClient` calls and prevents a reject-all contract from passing the audit.
+Custom fuzz targets should call this audit before `fuzz_token` as well.
+
 In this repo, the `soroban-token-fuzzer-driver` crate,
 in the [`fuzz`](./fuzz) directory, is such a crate. It includes
 the `fuzz_native_token` and `fuzz_example_token` fuzzers.
