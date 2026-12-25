@@ -5,7 +5,7 @@ use soroban_token_fuzzer::{audit_token_arguments, Config, ContractTokenOps, Toke
 use soroban_token_fuzzer::{fuzz_token, Input};
 
 // Built with stock wat2wasm from kalepail/bare-stellar token/published.wat and token/token.wat.
-// The first is the historical X post; the second validates addresses and uses separate persistent entries.
+// The first is the historical X post; the second validates addresses at construction and in calls, and uses separate persistent entries.
 const PUBLISHED: &[u8] = include_bytes!("fixtures/published-vulnerable.wasm");
 const REVISED: &[u8] = include_bytes!("fixtures/revised.wasm");
 
